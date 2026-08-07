@@ -557,6 +557,21 @@ def main():
 
     if not use_floor_mode:
         rooms = [r for r in rooms if r.Area > 0]
+        
+        # Filter out overlapping rooms/spaces (e.g. if a Room and an MEP Space occupy the exact same volume)
+        unique_rooms = []
+        seen_bboxes = set()
+        for r in rooms:
+            bbox = r.get_BoundingBox(None)
+            if not bbox: continue
+            # Round the min/max coordinates to 1 decimal place to identify duplicates
+            key = (round(bbox.Min.X, 1), round(bbox.Min.Y, 1), round(bbox.Max.X, 1), round(bbox.Max.Y, 1))
+            if key not in seen_bboxes:
+                seen_bboxes.add(key)
+                unique_rooms.append(r)
+        
+        rooms = unique_rooms
+        
         if not rooms:
             forms.alert("No valid rooms found in the selected scope.")
             return
@@ -611,6 +626,11 @@ def main():
 
     selected_pipe_type = None
     selected_system_type = None
+    connection_pipe = None
+    conn_start = None
+    conn_end = None
+    main_along_x = True
+    
     if enable_piping:
         pipe_types = FilteredElementCollector(doc).OfClass(PipeType).ToElements()
         if not pipe_types:
@@ -646,6 +666,25 @@ def main():
         if not st_name:
             return
         selected_system_type = system_type_dict[st_name]
+
+        # PROMPT USER FOR MAIN PIPE
+        try:
+            from Autodesk.Revit.UI.Selection import ObjectType
+            forms.alert("Next, click on an existing main pipe in the model.\nSprinkler branches will route to exactly where you click.", title="Select Connection Pipe")
+            sel_ref = uidoc.Selection.PickObject(ObjectType.Element, "Select an existing pipe to connect the sprinkler system to")
+            connection_pipe = doc.GetElement(sel_ref.ElementId)
+            if connection_pipe:
+                conn_curve = connection_pipe.Location.Curve
+                conn_start = conn_curve.GetEndPoint(0)
+                conn_end = conn_curve.GetEndPoint(1)
+                dir_vec = (conn_end - conn_start).Normalize()
+                if abs(dir_vec.X) > abs(dir_vec.Y):
+                    main_along_x = True
+                else:
+                    main_along_x = False
+        except:
+            forms.alert("Pipe selection cancelled. Piping will not be generated.")
+            enable_piping = False
 
     # ── 6. PROCESS ROOMS ──
     view3d = get_3d_view(doc)
@@ -704,6 +743,7 @@ def main():
                     'element': room
                 })
 
+        global_sprinklers = []
         for item in work_items:
             bbox = item['bbox']
             boundary_segs = item['boundary_segs']
@@ -837,72 +877,388 @@ def main():
             room_sprinklers = []
             for px, py in final_points:
                 if place_pendent:
-                    doc.Create.NewFamilyInstance(
+                    inst = doc.Create.NewFamilyInstance(
                         XYZ(px, py, ceiling_z), pendent_type, level,
                         Structure.StructuralType.NonStructural
                     )
                     total_placed += 1
-                    room_sprinklers.append({'x': px, 'y': py, 'z': ceiling_z})
+                    room_sprinklers.append({'x': px, 'y': py, 'z': ceiling_z, 'inst': inst, 'type': 'pendent'})
 
                 if place_upright:
                     upright_z = floor_z - (1.0 / 12.0)
-                    doc.Create.NewFamilyInstance(
+                    inst = doc.Create.NewFamilyInstance(
                         XYZ(px, py, upright_z), upright_type, level,
                         Structure.StructuralType.NonStructural
                     )
                     total_placed += 1
-                    room_sprinklers.append({'x': px, 'y': py, 'z': upright_z})
+                    room_sprinklers.append({'x': px, 'y': py, 'z': upright_z, 'inst': inst, 'type': 'upright'})
 
-            # ── Generate Auto-Piping ──
-            if enable_piping and selected_pipe_type and selected_system_type and room_sprinklers:
-                pipe_offset = 3.8 * M_TO_FT
-                
-                y_groups = {}
-                for sp in room_sprinklers:
-                    y_key = round(sp['y'], 1)
-                    if y_key not in y_groups:
-                        y_groups[y_key] = []
-                    y_groups[y_key].append(sp)
-
-                branch_ys = sorted(y_groups.keys())
-                branch_xs = set()
-
-                for y_key in branch_ys:
-                    sps = sorted(y_groups[y_key], key=lambda s: s['x'])
-                    if not sps: continue
-
-                    branch_z = sps[0]['z'] + pipe_offset
-                    start_sp = sps[0]
-                    end_sp = sps[-1]
-                    branch_xs.add(start_sp['x'])
-                    branch_xs.add(end_sp['x'])
-
-                    for sp in sps:
-                        try:
-                            drop = Pipe.Create(doc, selected_system_type.Id, selected_pipe_type.Id, level.Id, XYZ(sp['x'], sp['y'], sp['z']), XYZ(sp['x'], sp['y'], branch_z))
-                            drop.get_Parameter(BuiltInParameter.RBS_PIPE_DIAMETER_PARAM).Set(25.0 * MM_TO_FT)
-                        except: pass
-
-                    if start_sp['x'] != end_sp['x']:
-                        try:
-                            row_y = start_sp['y']
-                            branch = Pipe.Create(doc, selected_system_type.Id, selected_pipe_type.Id, level.Id, XYZ(start_sp['x'], row_y, branch_z), XYZ(end_sp['x'], row_y, branch_z))
-                            branch.get_Parameter(BuiltInParameter.RBS_PIPE_DIAMETER_PARAM).Set(25.0 * MM_TO_FT)
-                        except: pass
-
-                if len(branch_ys) > 1 and branch_xs:
-                    all_xs = sorted(list(branch_xs))
-                    mid_x = all_xs[len(all_xs)//2]
-                    first_y = y_groups[branch_ys[0]][0]['y']
-                    last_y = y_groups[branch_ys[-1]][0]['y']
-                    main_z = room_sprinklers[0]['z'] + pipe_offset
-                    
-                    try:
-                        main_pipe = Pipe.Create(doc, selected_system_type.Id, selected_pipe_type.Id, level.Id, XYZ(mid_x, first_y, main_z), XYZ(mid_x, last_y, main_z))
-                        main_pipe.get_Parameter(BuiltInParameter.RBS_PIPE_DIAMETER_PARAM).Set(40.0 * MM_TO_FT)
-                    except: pass
+            global_sprinklers.extend(room_sprinklers)
 
             rooms_processed += 1
+
+
+        # --- PASS 2: GLOBAL PIPING (Ignores Room Boundaries) ---
+        if enable_piping and connection_pipe and global_sprinklers:
+            curve = connection_pipe.Location.Curve
+            conn_start = curve.GetEndPoint(0)
+            conn_end = curve.GetEndPoint(1)
+            
+            dir_vec = (conn_end - conn_start).Normalize()
+            main_along_x = abs(dir_vec.X) > abs(dir_vec.Y)
+            
+            branch_z = conn_start.Z + 1.0
+            sp_z = global_sprinklers[0]['z']
+            if branch_z >= sp_z:
+                branch_z = conn_start.Z + ((sp_z - conn_start.Z) / 2.0)
+                
+            sys_id = selected_system_type.Id
+            pt_id = selected_pipe_type.Id
+            lev_id = global_sprinklers[0]['inst'].LevelId
+            
+            col_groups = {}
+            for sp in global_sprinklers:
+                key = round(sp['x'] * 2.0) / 2.0 if main_along_x else round(sp['y'] * 2.0) / 2.0
+                if key not in col_groups: col_groups[key] = []
+                col_groups[key].append(sp)
+                
+            def get_connectors_g(element):
+                conns = []
+                try:
+                    mep = element.MEPModel
+                    if mep and mep.ConnectorManager:
+                        for c in mep.ConnectorManager.Connectors: conns.append(c)
+                except: pass
+                if not conns:
+                    try:
+                        cm = element.ConnectorManager
+                        if cm:
+                            for c in cm.Connectors: conns.append(c)
+                    except: pass
+                return conns
+
+            def get_connector_closest_to_g(element, pt):
+                conns = get_connectors_g(element)
+                if not conns: return None
+                conns = sorted(conns, key=lambda c: c.Origin.DistanceTo(pt))
+                return conns[0]
+
+            def project_unbounded_g(pt, p1, p2):
+                d = (p2 - p1).Normalize()
+                return p1 + d * (pt - p1).DotProduct(d)
+
+            # NFPA 13 Pipe Sizing - Standard Metric Nominal Sizes (mm to feet)
+            def get_pipe_diam(sprinkler_count):
+                if sprinkler_count <= 2: return 25.0 * MM_TO_FT    # 25mm
+                if sprinkler_count <= 3: return 32.0 * MM_TO_FT    # 32mm
+                if sprinkler_count <= 5: return 40.0 * MM_TO_FT    # 40mm
+                if sprinkler_count <= 10: return 50.0 * MM_TO_FT   # 50mm
+                if sprinkler_count <= 20: return 65.0 * MM_TO_FT   # 65mm
+                if sprinkler_count <= 40: return 80.0 * MM_TO_FT   # 80mm
+                if sprinkler_count <= 65: return 100.0 * MM_TO_FT  # 100mm
+                if sprinkler_count <= 100: return 125.0 * MM_TO_FT # 125mm
+                if sprinkler_count <= 160: return 180.0 * MM_TO_FT # 180mm
+                return 200.0 * MM_TO_FT                            # 200mm
+
+            # Track branch connections for main pipe sizing
+            branch_connections = []  # list of {'point': XYZ, 'param': float, 'count': int}
+
+            for col_key, sps in col_groups.items():
+                if main_along_x:
+                    dummy_pt = XYZ(col_key, 0, conn_start.Z)
+                    pt_exact = project_unbounded_g(dummy_pt, conn_start, conn_end)
+                    line_val = pt_exact.X
+                    for sp in sps:
+                        if abs(line_val - sp['x']) > 0.01:
+                            try:
+                                ElementTransformUtils.MoveElement(doc, sp['inst'].Id, XYZ(line_val - sp['x'], 0, 0))
+                                sp['x'] = line_val
+                            except: pass
+                else:
+                    dummy_pt = XYZ(0, col_key, conn_start.Z)
+                    pt_exact = project_unbounded_g(dummy_pt, conn_start, conn_end)
+                    line_val = pt_exact.Y
+                    for sp in sps:
+                        if abs(line_val - sp['y']) > 0.01:
+                            try:
+                                ElementTransformUtils.MoveElement(doc, sp['inst'].Id, XYZ(0, line_val - sp['y'], 0))
+                                sp['y'] = line_val
+                            except: pass
+                            
+                # (get_pipe_diam is defined above the loop)
+
+                nodes = {}
+                dummy_pipes = []
+                
+                intersect_coord = pt_exact.Y if main_along_x else pt_exact.X
+                intersect_rounded = round(intersect_coord, 3)
+                
+                for sp in sps:
+                    coord = sp['y'] if main_along_x else sp['x']
+                    coord_rounded = round(coord, 3)
+                    if coord_rounded not in nodes: nodes[coord_rounded] = {'conns': [], 'sp': sp}
+                
+                if intersect_rounded not in nodes: nodes[intersect_rounded] = {'conns': [], 'sp': None}
+                
+                # Count total sprinklers on this branch
+                total_sp_on_branch = sum(1 for n in nodes.values() if n['sp'] is not None)
+                
+                # 1. Drop Pipe to Main
+                try:
+                    branch_pt = XYZ(pt_exact.X, pt_exact.Y, branch_z)
+                    drop_p = Pipe.Create(doc, sys_id, pt_id, lev_id, branch_pt, pt_exact)
+                    drop_diam = get_pipe_diam(total_sp_on_branch)
+                    drop_p.get_Parameter(BuiltInParameter.RBS_PIPE_DIAMETER_PARAM).Set(drop_diam)
+                    
+                    # Connect drop pipe to main pipe with a proper Tee
+                    drop_bottom = get_connector_closest_to_g(drop_p, pt_exact)
+                    if drop_bottom:
+                        # Find which pipe segment covers this point (main may have been split already)
+                        all_pipes = FilteredElementCollector(doc, doc.ActiveView.Id).OfCategory(BuiltInCategory.OST_PipeCurves).ToElements()
+                        target_pipe = None
+                        best_dist = 999
+                        for p in all_pipes:
+                            if p.Id == drop_p.Id:
+                                continue
+                            try:
+                                pc = p.Location.Curve
+                                proj = pc.Project(pt_exact)
+                                if proj and proj.Distance < best_dist:
+                                    # Check the point is within the curve bounds (not just the line extension)
+                                    param = proj.Parameter
+                                    p_start = pc.GetEndPoint(0)
+                                    p_end = pc.GetEndPoint(1)
+                                    curve_len = p_start.DistanceTo(p_end)
+                                    if curve_len > 0.001:
+                                        normalized = (proj.XYZPoint - p_start).GetLength() / curve_len
+                                        if -0.01 <= normalized <= 1.01:
+                                            # Check pipe diameter matches main pipe
+                                            p_diam = p.get_Parameter(BuiltInParameter.RBS_PIPE_DIAMETER_PARAM).AsDouble()
+                                            main_diam = connection_pipe.get_Parameter(BuiltInParameter.RBS_PIPE_DIAMETER_PARAM).AsDouble()
+                                            if abs(p_diam - main_diam) < 0.001:
+                                                best_dist = proj.Distance
+                                                target_pipe = p
+                            except:
+                                pass
+                        
+                        if target_pipe is None:
+                            target_pipe = connection_pipe
+                        
+                        tee_done = False
+                        # Method 1: NewTakeoffFitting
+                        try:
+                            doc.Create.NewTakeoffFitting(drop_bottom, target_pipe)
+                            tee_done = True
+                        except:
+                            pass
+                        
+                        # Method 2: Split the main pipe, then NewTeeFitting
+                        if not tee_done:
+                            try:
+                                from Autodesk.Revit.DB.Plumbing import PlumbingUtils
+                                new_pipe_id = PlumbingUtils.BreakCurve(doc, target_pipe.Id, pt_exact)
+                                if new_pipe_id and new_pipe_id != DB.ElementId.InvalidElementId:
+                                    # After break: target_pipe is one half, new_pipe_id is other half
+                                    # Both have a connector at pt_exact
+                                    new_pipe = doc.GetElement(new_pipe_id)
+                                    
+                                    # Find connectors closest to pt_exact on both halves
+                                    c1 = get_connector_closest_to_g(target_pipe, pt_exact)
+                                    c2 = get_connector_closest_to_g(new_pipe, pt_exact)
+                                    
+                                    if c1 and c2:
+                                        doc.Create.NewTeeFitting(c1, c2, drop_bottom)
+                                        tee_done = True
+                            except:
+                                pass
+                    
+                    drop_top = get_connector_closest_to_g(drop_p, branch_pt)
+                    if drop_top: nodes[intersect_rounded]['conns'].append(drop_top)
+                except: pass
+                
+                # 2. Branch Segments (sized by downstream sprinkler count)
+                sorted_coords = sorted(nodes.keys())
+                # Find drop index in sorted list
+                drop_idx = 0
+                for idx, sc in enumerate(sorted_coords):
+                    if abs(sc - intersect_rounded) < 0.01:
+                        drop_idx = idx
+                        break
+                
+                # Pre-calculate downstream sprinkler count for each segment
+                seg_sizes = {}
+                for i in range(len(sorted_coords) - 1):
+                    if i < drop_idx:
+                        # Left side of drop: counts sprinklers from start to i (inclusive)
+                        count = sum(1 for j in range(0, i + 1) if nodes[sorted_coords[j]].get('sp') is not None)
+                    elif i >= drop_idx:
+                        # Right side of drop: counts sprinklers from i+1 to end
+                        count = sum(1 for j in range(i + 1, len(sorted_coords)) if nodes[sorted_coords[j]].get('sp') is not None)
+                    else:
+                        count = total_sp_on_branch
+                    seg_sizes[i] = max(count, 1)
+                
+                for i in range(len(sorted_coords) - 1):
+                    c1 = sorted_coords[i]
+                    c2 = sorted_coords[i+1]
+                    pt1 = XYZ(line_val, c1, branch_z) if main_along_x else XYZ(c1, line_val, branch_z)
+                    pt2 = XYZ(line_val, c2, branch_z) if main_along_x else XYZ(c2, line_val, branch_z)
+                    if pt1.DistanceTo(pt2) > 0.01:
+                        try:
+                            seg_diam = get_pipe_diam(seg_sizes.get(i, 1))
+                            seg = Pipe.Create(doc, sys_id, pt_id, lev_id, pt1, pt2)
+                            seg.get_Parameter(BuiltInParameter.RBS_PIPE_DIAMETER_PARAM).Set(seg_diam)
+                            seg_c1 = get_connector_closest_to_g(seg, pt1)
+                            seg_c2 = get_connector_closest_to_g(seg, pt2)
+                            if seg_c1: nodes[c1]['conns'].append(seg_c1)
+                            if seg_c2: nodes[c2]['conns'].append(seg_c2)
+                        except: pass
+                        
+                # Store segment sizes at each node for dummy pipe matching
+                for i in range(len(sorted_coords) - 1):
+                    c1 = sorted_coords[i]
+                    c2 = sorted_coords[i+1]
+                    d = get_pipe_diam(seg_sizes.get(i, 1))
+                    c1r = round(c1, 3)
+                    c2r = round(c2, 3)
+                    if c1r in nodes:
+                        if 'max_branch_diam' not in nodes[c1r]: nodes[c1r]['max_branch_diam'] = d
+                        else: nodes[c1r]['max_branch_diam'] = max(nodes[c1r]['max_branch_diam'], d)
+                    if c2r in nodes:
+                        if 'max_branch_diam' not in nodes[c2r]: nodes[c2r]['max_branch_diam'] = d
+                        else: nodes[c2r]['max_branch_diam'] = max(nodes[c2r]['max_branch_diam'], d)
+                        
+                # 3. Dummy UP pipes (matched to branch size) for Tees
+                for coord, data in nodes.items():
+                    sp = data['sp']
+                    conns = data['conns']
+                    pt = XYZ(line_val, coord, branch_z) if main_along_x else XYZ(coord, line_val, branch_z)
+                    if sp:
+                        # Match dummy size to the largest branch at this node
+                        dummy_diam = data.get('max_branch_diam', get_pipe_diam(1))
+                        dummy_top = XYZ(pt.X, pt.Y, pt.Z + 1.0)
+                        dummy = Pipe.Create(doc, sys_id, pt_id, lev_id, pt, dummy_top)
+                        dummy.get_Parameter(BuiltInParameter.RBS_PIPE_DIAMETER_PARAM).Set(dummy_diam)
+                        dummy_pipes.append(dummy.Id)
+                        dummy_conn = get_connector_closest_to_g(dummy, pt)
+                        if dummy_conn: conns.append(dummy_conn)
+                    fitting = None
+                    try:
+                        if len(conns) == 2:
+                            fitting = doc.Create.NewElbowFitting(conns[0], conns[1])
+                        elif len(conns) >= 3:
+                            horiz = []
+                            vert = []
+                            for c in conns:
+                                if abs(c.CoordinateSystem.BasisZ.Z) > 0.5: vert.append(c)
+                                else: horiz.append(c)
+                            if len(conns) == 3:
+                                if len(horiz) == 2 and len(vert) == 1: fitting = doc.Create.NewTeeFitting(horiz[0], horiz[1], vert[0])
+                                elif len(vert) == 2 and len(horiz) == 1: fitting = doc.Create.NewTeeFitting(vert[0], vert[1], horiz[0])
+                                else: fitting = doc.Create.NewTeeFitting(conns[0], conns[1], conns[2])
+                            elif len(conns) == 4:
+                                if len(horiz) == 2 and len(vert) == 2: fitting = doc.Create.NewCrossFitting(horiz[0], horiz[1], vert[0], vert[1])
+                                else: fitting = doc.Create.NewCrossFitting(conns[0], conns[1], conns[2], conns[3])
+                    except: pass
+                    data['fitting'] = fitting
+                    
+                # 4. Delete Dummy Pipes
+                for d_id in dummy_pipes:
+                    try: doc.Delete(d_id)
+                    except: pass
+                    
+                # 5. True 25mm Risers with auto Reducers
+                for coord, data in nodes.items():
+                    sp = data['sp']
+                    fitting = data.get('fitting')
+                    if not sp or not fitting: continue
+                    try:
+                        f_conns = get_connectors_g(fitting)
+                        up_conn = None
+                        for c in f_conns:
+                            if c.CoordinateSystem.BasisZ.Z > 0.5 and not c.IsConnected:
+                                up_conn = c
+                                break
+                        if up_conn:
+                            sp_top_z = sp['z']
+                            if sp.get('type') == 'upright': sp_top_z -= (1.5 / 12.0)
+                            else: sp_top_z += (1.5 / 12.0)
+                            riser_start = up_conn.Origin
+                            riser_end = XYZ(riser_start.X, riser_start.Y, sp_top_z)
+                            riser = Pipe.Create(doc, sys_id, pt_id, lev_id, riser_start, riser_end)
+                            riser.get_Parameter(BuiltInParameter.RBS_PIPE_DIAMETER_PARAM).Set(get_pipe_diam(1))  # 1 in for 1 sprinkler
+                            riser_bottom = get_connector_closest_to_g(riser, riser_start)
+                            riser_bottom.ConnectTo(up_conn)
+                            riser_top = get_connector_closest_to_g(riser, riser_end)
+                            sp_origin = XYZ(sp['x'], sp['y'], sp['z'])
+                            sp_conn = get_connector_closest_to_g(sp['inst'], sp_origin)
+                            if sp_conn: riser_top.ConnectTo(sp_conn)
+                    except: pass
+
+                # Record this branch's connection for main pipe sizing
+                try:
+                    param = curve.Project(pt_exact).Parameter
+                    branch_connections.append({'point': pt_exact, 'param': param, 'count': total_sp_on_branch})
+                except: pass
+
+            # --- PASS 3: MAIN PIPE SIZING ---
+            # Size each segment of the main pipe based on cumulative downstream sprinklers
+            if branch_connections:
+                # Sort branches by their position along the main pipe (parameter)
+                branch_connections.sort(key=lambda b: b['param'])
+                
+                # Calculate cumulative count from each end
+                # We size from the END of the pipe (dead end) toward the START (feed)
+                # The segment nearest the dead end serves fewer sprinklers
+                total_all = sum(b['count'] for b in branch_connections)
+                
+                # Find all pipe segments on the main pipe line after splitting
+                original_diam = connection_pipe.get_Parameter(BuiltInParameter.RBS_PIPE_DIAMETER_PARAM).AsDouble()
+                all_view_pipes = FilteredElementCollector(doc, doc.ActiveView.Id).OfCategory(BuiltInCategory.OST_PipeCurves).ToElements()
+                
+                main_segments = []
+                for p in all_view_pipes:
+                    try:
+                        pc = p.Location.Curve
+                        p_start = pc.GetEndPoint(0)
+                        p_end = pc.GetEndPoint(1)
+                        mid = (p_start + p_end) / 2.0
+                        
+                        # Check if this pipe is colinear with the original main pipe
+                        proj = curve.Project(mid)
+                        if proj and proj.Distance < 0.1:  # Within 0.1 ft of original line
+                            # Check it's not a branch/riser (should be roughly same direction)
+                            p_dir = (p_end - p_start).Normalize()
+                            dot = abs(p_dir.DotProduct(dir_vec))
+                            if dot > 0.9:  # Nearly parallel to main pipe
+                                param_mid = proj.Parameter
+                                main_segments.append({'pipe': p, 'param': param_mid})
+                    except:
+                        pass
+                
+                if main_segments:
+                    main_segments.sort(key=lambda s: s['param'])
+                    
+                    for seg in main_segments:
+                        seg_param = seg['param']
+                        
+                        # Count sprinklers DOWNSTREAM of this segment
+                        # (all branches with param > this segment's param)
+                        # This assumes feed comes from the start (param=0)
+                        downstream_count = sum(b['count'] for b in branch_connections if b['param'] >= seg_param)
+                        
+                        # If this segment is past all branches, count upstream instead
+                        upstream_count = sum(b['count'] for b in branch_connections if b['param'] <= seg_param)
+                        
+                        # Use the LARGER count (the segment serves whichever side has more)
+                        serve_count = max(downstream_count, upstream_count, 1)
+                        
+                        new_diam = get_pipe_diam(serve_count)
+                        try:
+                            seg['pipe'].get_Parameter(BuiltInParameter.RBS_PIPE_DIAMETER_PARAM).Set(new_diam)
+                        except:
+                            pass
+
 
     forms.alert(
         "Sprinkler layout completed!\n\n"
